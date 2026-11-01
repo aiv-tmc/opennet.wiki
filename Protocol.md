@@ -4,7 +4,7 @@ inline; verification always recomputes the domain-tagged signing
 payload from the decoded fields, so a signature never covers bytes the
 receiver cannot reconstruct.
 
-`PROTOCOL_VERSION` (currently **7**) is negotiated before any signature
+`PROTOCOL_VERSION` (currently **9**) is negotiated before any signature
 is checked, and every signing payload includes the version — downgrade
 and cross-version confusion fail closed.
 
@@ -48,7 +48,16 @@ Domain tags in brackets; all payloads are postcard tuples of
 | `Ann` | node_id, mode, trust, points, gpus, receipt_head, unix_ts, pubkey, signature | `("ann", v, node_id, mode, trust, points, gpus, receipt_head, unix_ts)` |
 | `TaskBid` | task_id, trust, consumed, expires_unix, pubkey, signature | `("bid", v, task_id, trust, consumed, expires_unix)` |
 | `TaskAssign` | task_id, command, timeout_secs, ram_mb, gpus, pubkey, signature | `("assign", v, task_id, command, timeout_secs, ram_mb, gpus)` |
-| `TaskAccept` / `TaskReject` / `TaskResult` | task_id (+reason / outcome) | unsigned; ride the authenticated connection |
+| `TaskAccept` | task_id, unix_ts, pubkey, signature | `("accept", v, task_id, unix_ts)` |
+| `TaskReject` | task_id, reason, unix_ts, pubkey, signature | `("reject", v, task_id, reason, unix_ts)` |
+| `TaskResult` | task_id, outcome, unix_ts, pubkey, signature | `("result", v, task_id, outcome_hash, unix_ts)` — the outcome hash commits to exit_code, stdout and stderr |
+
+Every market decision is signed by the provider's identity key: a
+consumer's request waiter completes only when the frame's signature
+verifies against the exact provider node id the request was booked
+with, so a decision injected from any other key — even one sharing the
+provider's listener port — can never satisfy or poison an in-flight
+request. Task identifiers are 128-bit random values.
 
 `Ann.receipt_head` is the rolling blake3 chain over the node's receipt
 journal; the genesis head means "no history". `TaskResult.outcome`
@@ -65,7 +74,33 @@ billed_secs.
 The provider sends `Receipt` one frame **before** its `TaskResult`; the
 consumer verifies signature + provider identity + outcome hash, appends
 the receipt to its journal, countersigns with `ReceiptAck`, and settles
-the reservation by the receipt charge (capped by the reservation).
+the reservation by the receipt charge (capped by the reservation). A
+receipt is accepted into the journal only when its signature verifies
+against the embedded provider key — on append **and** on every replay
+from disk, because the journal is evidence and silently skipping
+evidence is worse than refusing to start. Every ack must bind to a
+receipt the node actually issued: unknown task ids, hash mismatches and
+unverifiable signatures are refused and never reach the ack journal.
+
+### Receipt chain audit (v8)
+
+| Frame | Fields | Signing payload |
+|---|---|---|
+| `ReceiptRequest` | request_id, head_before, limit, unix_ts, pubkey, signature | `("receipt_request", v, request_id, head_before, limit, unix_ts)` |
+| `ReceiptResponse` | request_id, head_before, receipts, head_after, complete, unix_ts, pubkey, signature | `("receipt_response", v, request_id, head_before, receipts, head_after, complete, unix_ts)` |
+
+Any node may request one window of a peer's journal; the response
+echoes the request id and carries the chain slice, the head after the
+slice and `complete` when the slice reached the chain end. The requestor
+recomputes the chaining hash, re-verifies every receipt's signature and
+compares the final head with the announcement.
+
+Bid policy is evidence-gated (v9): a consumer announcing trust above the
+genesis endowment with a non-genesis head must pass this audit at bid
+time. A recomputed head that does not match the announcement is a
+refusal ("receipt chain audit failed"); a peer that cannot answer the
+request at all is a refusal too ("receipt chain audit unavailable").
+Unverifiable trust claims never trade at face value.
 
 ### Swarm (v6)
 
@@ -80,7 +115,7 @@ the reservation by the receipt charge (capped by the reservation).
 | `SwarmDone` | plan_id, reason | unsigned |
 
 Shard-host launch failures are reported as `SwarmDone` with the reason
-`"shard <i> launch failed: ..."`; the coordinator relaunches the
+`"shard &lt;i&gt; launch failed: ..."`; the coordinator relaunches the
 identical signed launch on the plan's spare slot.
 
 ### WAN gossip (v7)
@@ -100,6 +135,8 @@ addresses as unverified; signed `Ann`s provide every verified field.
 | v5 | `Receipt`, `ReceiptAck`, `Ann.receipt_head` — billing receipts |
 | v6 | `SwarmJoin.gpus`, `ShardLaunch.gpus` — GPU shards |
 | v7 | `PeerGossip` — WAN seed gossip |
+| v8 | `ReceiptRequest`/`ReceiptResponse` — on-demand receipt-chain audit windows |
+| v9 | Signed `TaskAccept`/`TaskReject`/`TaskResult`; strict bid-time chain audit; journal signature enforcement; ack-to-receipt binding |
 
 Bumping rules: any field addition/removal/reordering or semantics change
 bumps the version; greets with a mismatched version are dropped before
