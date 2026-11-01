@@ -1,67 +1,112 @@
-All node traffic runs over persistent TCP connections. Every connection
-starts with one `ConnHello { version, listen_addr }` frame; mismatched
-`PROTOCOL_VERSION` values drop the connection before any payload. Frames
-are length-prefixed (`u32` big-endian length + postcard body, max 1 MiB).
+One `Message` enum, postcard-encoded, riding a persistent encrypted TCP
+transport. Signed variants carry the ed25519 public key and signature
+inline; verification always recomputes the domain-tagged signing
+payload from the decoded fields, so a signature never covers bytes the
+receiver cannot reconstruct.
 
-## Identifiers
+`PROTOCOL_VERSION` (currently **7**) is negotiated before any signature
+is checked, and every signing payload includes the version — downgrade
+and cross-version confusion fail closed.
 
-* **node id**: first 8 bytes of blake3 of the ed25519 public key, hex
-  encoded. Proving a signature proves the node id.
-* **peer address**: `tcp:&lt;ip&gt;:&lt;port&gt;` of the daemon's TCP listener, the same
-  string used in multicast HELLOs and as the routing table key.
+## Frame transport
 
-## Connection validation
+- Length-prefixed frames: 4-byte little-endian length + payload, hard
+  cap 1 MiB (`MAX_FRAME`) enforced on both read and write.
+- Every connection: X25519 ephemeral key exchange with ed25519-signed
+  greetings → directional ChaCha20-Poly1305 session keys (blake3 KDF
+  over `shared ‖ i_nonce ‖ r_nonce ‖ i_eph ‖ r_eph`, two domain-
+  separated contexts).
+- Data-frame nonces: strictly increasing 96-bit counter per direction.
+  `open()` allows one position of lookahead (a failed or one-slot-early
+  frame never desyncs the session) and advances past consumed slots only
+  on success; replays of consumed slots still fail.
+- Limits: greeting 10 s, connect 5 s, write deadline 30 s, connection
+  budget 256 (accept loop refuses beyond it; each socket's own reader
+  releases its claim exactly once).
+- Greeting validation order: version → advertised listen address vs
+  real socket IP (wildcard accepted) → signature. Wildcard
+  advertisements are rewritten to the peer's real socket IP at
+  registration; discovery advertises the egress IP probed by
+  `advertise_id()`.
 
-The greeting is authenticated against the socket: the advertised
-`listen_addr` must parse as a socket address whose IP equals the observed
-peer IP of the connection. A greeting borrowing somebody else's address
-is dropped before registration, so the unsigned messages that ride on
-persistent connections (`TaskResult`, `ShardFwd`, `ShardReady`,
-`ShardOut`, `SwarmDone`) cannot be injected through a borrowed identity.
-Every registered socket holds one unit of a shared connection budget
-released by its own reader on death, so reconnect churn cannot exhaust
-the 256-connection cap.
+## Messages and signing payloads
 
-## Signed messages
+Domain tags in brackets; all payloads are postcard tuples of
+`(tag, PROTOCOL_VERSION, fields...)`.
 
-`Ann`, `SwarmJoin`, `SwarmLeave`, `TaskBid`, `TaskAssign` and `ShardLaunch`
-carry `pubkey`, `unix_ts` and `signature`. The signature covers an exact
-postcard tuple built by the matching `Message::*_signing_payload` helper;
-verifying parties rebuild the tuple byte-for-byte. `signature` travels as
-`Vec&lt;u8&gt;` (serde fixed-array limit) and is checked as `[u8; 64]`.
-`SwarmLeave` carries only the key material and retracts **all** offers of
-that node; peers clear the corresponding routing entries on receipt.
+### Connection layer
 
-Freshness windows (`ann_max_age_secs`, `ann_future_skew_secs`) reject
-replayed announcements. Failed verification is penalized against the
-*connection address*, never a claimed node id — a replayed frame must not
-damage the reputation of the identity it borrows.
+| Frame | Fields | Signing payload |
+|---|---|---|
+| `ConnHello` | version, listen_addr, eph_pubkey, nonce, pubkey, signature | `("conn_hello", v, listen_addr, eph, nonce)` |
+| `ConnAccept` | version, eph_pubkey, nonce, pubkey, signature | `("conn_accept", v, dialer_nonce, acceptor_nonce, dialer_eph, acceptor_eph)` — the dialer nonce binds the accept to one handshake |
 
-## Task market messages
+### Identity and market
 
-* `TaskBid { task_id, trust, consumed, expires_unix, pubkey, signature }` —
-  `trust` is the post-reservation coefficient; the provider compares it to
-  the last announced value and applies the `min_trust` floor with its own
-  `in_flight` accounting.
-* `TaskAccept` / `TaskReject { reason }` — the bid decision.
-* `TaskAssign { task_id, command, timeout_secs, pubkey, signature }` —
-  signed by the same key as the bid; the provider launches only task ids it
-  accepted from that exact node.
-* `TaskResult { task_id, outcome }` — `outcome.billed_secs` is the shared
-  billing basis; the consumer caps it by the wall time observed between
-  accept and result plus a small slack, and by the reservation.
+| Frame | Fields | Signing payload |
+|---|---|---|
+| `Ann` | node_id, mode, trust, points, gpus, receipt_head, unix_ts, pubkey, signature | `("ann", v, node_id, mode, trust, points, gpus, receipt_head, unix_ts)` |
+| `TaskBid` | task_id, trust, consumed, expires_unix, pubkey, signature | `("bid", v, task_id, trust, consumed, expires_unix)` |
+| `TaskAssign` | task_id, command, timeout_secs, ram_mb, gpus, pubkey, signature | `("assign", v, task_id, command, timeout_secs, ram_mb, gpus)` |
+| `TaskAccept` / `TaskReject` / `TaskResult` | task_id (+reason / outcome) | unsigned; ride the authenticated connection |
 
-## Transport hardening
+`Ann.receipt_head` is the rolling blake3 chain over the node's receipt
+journal; the genesis head means "no history". `TaskResult.outcome`
+carries exit_code, stdout, stderr (each capped at 64 KiB) and
+billed_secs.
 
-* Single serialized buffer per frame — no header/body split.
-* 256-connection cap enforced on both accept and connect, 10 s greeting
-  deadline, and an idle read deadline on every persistent socket so dead
-  connections are re-established on demand.
-* Oversized lengths are rejected before allocation.
+### Billing receipts (v5)
 
-## Discovery
+| Frame | Fields | Signing payload |
+|---|---|---|
+| `Receipt` | task_id, provider_node, billed_secs, charge, outcome_hash, unix_ts, pubkey, signature | `("receipt", v, task_id, provider_node, billed_secs, charge, outcome_hash, unix_ts)` |
+| `ReceiptAck` | task_id, receipt_hash, unix_ts, pubkey, signature | `("receipt_ack", v, task_id, receipt_hash, unix_ts)` |
 
-Unsigned `HELLO tcp:&lt;ip&gt;:&lt;port&gt;` UDP datagrams to the multicast group,
-strictly validated, joined on every local IPv4 interface (getifaddrs).
-HELLOs only refresh routing-table freshness; verified fields are written
-exclusively by signed traffic.
+The provider sends `Receipt` one frame **before** its `TaskResult`; the
+consumer verifies signature + provider identity + outcome hash, appends
+the receipt to its journal, countersigns with `ReceiptAck`, and settles
+the reservation by the receipt charge (capped by the reservation).
+
+### Swarm (v6)
+
+| Frame | Fields | Signing payload |
+|---|---|---|
+| `SwarmJoin` | program, max_shard_ram_mb, cpu_cores, gpus, unix_ts, pubkey, signature | `("swarm_join", v, program, ram, cores, gpus, ts)` |
+| `SwarmLeave` | unix_ts, pubkey, signature | `("swarm_leave", v, ts)` |
+| `ShardLaunch` | plan_id, shard_index, program, artifact_hash, layer_from, layer_to, ram_mb, gpus, next_addr, unix_ts, pubkey, signature | `("shard_launch", v, plan_id, index, program, artifact_hash, from, to, ram_mb, gpus, next_addr, ts)` |
+| `ShardReady` | plan_id, shard_index | unsigned |
+| `ShardFwd` | plan_id, seq, src, dst, payload | unsigned; per-source seq strictly increasing |
+| `ShardOut` | plan_id, seq, payload | unsigned; plan-local `out_seq` strictly increasing |
+| `SwarmDone` | plan_id, reason | unsigned |
+
+Shard-host launch failures are reported as `SwarmDone` with the reason
+`"shard <i> launch failed: ..."`; the coordinator relaunches the
+identical signed launch on the plan's spare slot.
+
+### WAN gossip (v7)
+
+| Frame | Fields | Signing payload |
+|---|---|---|
+| `PeerGossip` | addrs (≤64), unix_ts, pubkey, signature | `("peer_gossip", v, addrs, ts)` |
+
+Gossip carries dial addresses only — no identity claims. Receivers seed
+addresses as unverified; signed `Ann`s provide every verified field.
+
+## Version history
+
+| Version | Change |
+|---|---|
+| v4 | `Ann.gpus`, `TaskAssign.ram_mb/gpus` — GPU market |
+| v5 | `Receipt`, `ReceiptAck`, `Ann.receipt_head` — billing receipts |
+| v6 | `SwarmJoin.gpus`, `ShardLaunch.gpus` — GPU shards |
+| v7 | `PeerGossip` — WAN seed gossip |
+
+Bumping rules: any field addition/removal/reordering or semantics change
+bumps the version; greets with a mismatched version are dropped before
+signature validation; signing payloads always include the version.
+
+## Freshness windows
+
+Announcements, swarm offers, launches and gossip timestamps must satisfy
+`now − ann_max_age ≤ ts ≤ now + ann_future_skew` (default 120 s / 120 s)
+or they are dropped as replays and the sender address is penalized.
